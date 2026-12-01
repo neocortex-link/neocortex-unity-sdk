@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Neocortex.Data;
 using UnityEngine;
@@ -23,7 +24,8 @@ namespace Neocortex.Samples
         private static readonly Color Half = new(0.94f, 0.77f, 0.36f, 1);
         private static readonly Color Bad = new(0.93f, 0.42f, 0.42f, 1);
         private static readonly Color ChipFill = new(0.129f, 0.129f, 0.129f, 1);
-        private static readonly Color ChipCurrent = new(0.2f, 0.2f, 0.2f, 1);
+        private static readonly Color ChipInk = new(0.08f, 0.08f, 0.08f, 1);
+        private const float DisabledAlpha = 0.4f;
 
         /// <summary>One player's "Reply As" chip.</summary>
         [Serializable]
@@ -34,6 +36,9 @@ namespace Neocortex.Samples
             public Outline outline;
             public Text name;
             public Text score;
+
+            [NonSerialized] public Color nameColor;
+            [NonSerialized] public Color scoreColor;
         }
 
         [SerializeField] private NeocortexQuizAgent quiz;
@@ -66,7 +71,6 @@ namespace Neocortex.Samples
         [SerializeField] private Button resyncButton;
 
         [Header("Turn")]
-        [SerializeField] private Toggle typedToggle;
         [SerializeField] private Button hintButton;
         [SerializeField] private Button passButton;
         [SerializeField] private Button passRestButton;
@@ -80,6 +84,7 @@ namespace Neocortex.Samples
         private QuizOption[] options = Array.Empty<QuizOption>();
         private int current;
         private string errorText;
+        private readonly Dictionary<UnityEngine.Object, float> baseAlpha = new();
 
         private void Start()
         {
@@ -89,6 +94,8 @@ namespace Neocortex.Samples
             for (int i = 0; i < seats.Length; i++)
             {
                 int seat = i;
+                seats[i].nameColor = seats[i].name.color;
+                seats[i].scoreColor = seats[i].score.color;
                 seats[i].button.gameObject.SetActive(i < players.Length);
                 if (i < players.Length) seats[i].name.text = players[i].displayName;
                 seats[i].button.onClick.AddListener(() => Select(seat));
@@ -100,7 +107,8 @@ namespace Neocortex.Samples
             }
             ShowOptions(null);
 
-            answerInput.OnSendButtonClicked.AddListener(text => AnswerAsCurrent(text, typedToggle.isOn));
+            // The text box is typed, so its answers are judged as written.
+            answerInput.OnSendButtonClicked.AddListener(text => AnswerAsCurrent(text, true));
             startButton.onClick.AddListener(Begin);
             abortButton.onClick.AddListener(() => { quiz.Abort(); Refresh(); });
             resyncButton.onClick.AddListener(() => { errorText = null; quiz.Resync(); });
@@ -144,21 +152,25 @@ namespace Neocortex.Samples
             bool started = !string.IsNullOrEmpty(quiz.SessionId);
             bool running = started && !quiz.IsFinished;
 
-            answerField.interactable = open;
+            SetInteractable(answerField, open, fadeText: false);
             answerHint.text = open && current < players.Length ? $"Reply as {players[current].displayName}..." : "Wait for the question...";
-            hintButton.interactable = open && quiz.CurrentQuestion != null && quiz.CurrentQuestion.hasHint;
-            passButton.interactable = open;
-            passRestButton.interactable = open && players.Length > 1;
-            abortButton.interactable = running;
-            resyncButton.interactable = running;
-            foreach (Button option in optionButtons) option.interactable = open;
+            SetInteractable(hintButton, open && quiz.CurrentQuestion != null && quiz.CurrentQuestion.hasHint);
+            SetInteractable(passButton, open);
+            SetInteractable(passRestButton, open && players.Length > 1);
+            SetInteractable(abortButton, running);
+            SetInteractable(resyncButton, running);
+            foreach (Button option in optionButtons) SetInteractable(option, open);
             startLabel.text = started ? "Restart" : "Start";
 
+            // The player whose turn it is gets a solid amber chip while the host waits for an answer.
             for (int i = 0; i < players.Length; i++)
             {
                 bool judged = verdicts[i].a > 0;
-                seats[i].fill.color = i == current ? ChipCurrent : ChipFill;
-                seats[i].outline.effectColor = judged ? verdicts[i] : i == current ? Amber : new Color(Amber.r, Amber.g, Amber.b, 0.35f);
+                bool answering = open && i == current;
+                seats[i].fill.color = answering ? Amber : ChipFill;
+                seats[i].name.color = answering ? ChipInk : seats[i].nameColor;
+                seats[i].score.color = answering ? ChipInk : seats[i].scoreColor;
+                seats[i].outline.effectColor = judged ? verdicts[i] : answering ? Amber : new Color(Amber.r, Amber.g, Amber.b, 0.35f);
             }
 
             if (!string.IsNullOrEmpty(errorText)) Note(errorText, Bad);
@@ -166,8 +178,41 @@ namespace Neocortex.Samples
             else if (quiz.IsFinished) Note("Show over. Press Restart to play again.", Muted);
             else if (quiz.IsBusy) Note($"{hostName} is thinking...", Muted);
             else if (quiz.Expecting == QuizExpecting.Nothing) Note($"{hostName} is speaking.", Muted);
-            else if (quiz.PendingParticipants.Length > 1) Note($"Waiting on {quiz.PendingParticipants.Length} players.", Muted);
-            else if (current < players.Length) Note($"Waiting for {players[current].displayName}.", Muted);
+            else if (current < players.Length) Note($"{players[current].displayName}'s turn to answer.", Amber);
+        }
+
+        /// <summary>
+        ///     Enables or disables a control. Its fill stays opaque (the scene's Disabled Color), so the
+        ///     amber outline drawn behind it never shows through; the outline and label fade instead.
+        /// </summary>
+        /// <param name="fadeText">False keeps the label as is, for an input whose placeholder says why it is closed.</param>
+        private void SetInteractable(Selectable control, bool on, bool fadeText = true)
+        {
+            control.interactable = on;
+
+            foreach (Outline outline in control.GetComponents<Outline>())
+            {
+                outline.effectColor = Faded(outline, outline.effectColor, on);
+            }
+
+            if (!fadeText) return;
+            foreach (Text label in control.GetComponentsInChildren<Text>(true))
+            {
+                label.color = Faded(label, label.color, on);
+            }
+        }
+
+        // Each graphic's own alpha, read once, so fading never compounds.
+        private Color Faded(UnityEngine.Object owner, Color color, bool on)
+        {
+            if (!baseAlpha.TryGetValue(owner, out float alpha))
+            {
+                alpha = color.a;
+                baseAlpha[owner] = alpha;
+            }
+
+            color.a = on ? alpha : alpha * DisabledAlpha;
+            return color;
         }
 
         private void Note(string text, Color color)
